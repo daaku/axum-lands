@@ -1,0 +1,20 @@
+[package]
+name = "lands"
+version = "0.1.0"
+authors = ["Naitik Shah <n@daaku.org>"]
+edition = "2024"
+description = "Listen and serve for axum: systemd socket activation, PORT and ADDR from the environment, and graceful shutdown on signals."
+repository = "https://github.com/daaku/lands-rs"
+license = "MIT"
+readme = "readme.md"
+keywords = ["axum", "systemd", "socket-activation", "graceful-shutdown", "listenfd"]
+categories = ["web-programming::http-server", "network-programming"]
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+listenfd = "1.0"
+tokio = { version = "1", features = ["macros", "net", "signal", "time"] }
+
+[dev-dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread"] }
