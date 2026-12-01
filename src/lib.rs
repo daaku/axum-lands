@@ -1,89 +1,59 @@
 #![doc = include_str!("../readme.md")]
 #![warn(missing_docs)]
 
-use std::fmt;
+use std::fmt::Debug;
+use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
-use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
-use std::task::{Context, Poll};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
 
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::{TcpListener, TcpStream};
+use axum::Router;
+use axum::serve::Listener;
+use tokio::net::TcpListener;
 #[cfg(unix)]
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixListener;
 
-/// A listening socket: one inherited from systemd, or bound to an address
-/// from the environment or the code.
+/// Returns a TCP listener from the first of:
 ///
-/// It implements [`axum::serve::Listener`], so it can be passed to
-/// [`axum::serve()`].
-#[derive(Debug)]
-pub enum Listener {
-    /// A TCP socket.
-    Tcp(TcpListener),
-    /// A Unix stream socket. Only systemd can pass one of these.
-    #[cfg(unix)]
-    Unix(UnixListener),
+/// 1. The first socket passed by systemd socket activation (`LISTEN_FDS`
+///    and `LISTEN_PID`).
+/// 2. `PORT` from the environment. A number listens on every IPv4
+///    interface (`0.0.0.0:PORT`), and anything with a colon is used as a
+///    `host:port`.
+/// 3. `ADDR` from the environment, a `host:port`.
+/// 4. `default_addr`, a `host:port`.
+///
+/// Empty environment variables are treated as unset.
+///
+/// # Errors
+///
+/// Fails if systemd passed something other than a TCP socket (see
+/// [`unix_listener`] for Unix sockets), or if binding the address fails. The
+/// error names the address.
+pub async fn tcp_listener(default_addr: &str) -> io::Result<TcpListener> {
+    if let Some(l) = listenfd::ListenFd::from_env().take_tcp_listener(0)? {
+        l.set_nonblocking(true)?;
+        return TcpListener::from_std(l);
+    }
+    let addr = address(env("PORT"), env("ADDR"), default_addr);
+    TcpListener::bind(&addr)
+        .await
+        .map_err(|e| io::Error::new(e.kind(), format!("listen on {addr}: {e}")))
 }
 
-impl Listener {
-    /// Returns the first listener from:
-    ///
-    /// 1. The first socket passed by systemd socket activation (`LISTEN_FDS`
-    ///    and `LISTEN_PID`), TCP or Unix.
-    /// 2. `PORT` from the environment. A number listens on every IPv4
-    ///    interface (`0.0.0.0:PORT`), and anything with a colon is used as a
-    ///    `host:port`.
-    /// 3. `ADDR` from the environment, a `host:port`.
-    /// 4. `default_addr`, a `host:port`.
-    ///
-    /// Empty environment variables are treated as unset.
-    ///
-    /// # Errors
-    ///
-    /// Fails if systemd passed something other than a TCP or Unix stream
-    /// socket, or if binding the address fails. The error names the address.
-    pub async fn from_env(default_addr: &str) -> io::Result<Listener> {
-        let mut fds = listenfd::ListenFd::from_env();
-        // Fails, leaving the socket in place, if it is not a Unix socket.
-        #[cfg(unix)]
-        if let Ok(Some(l)) = fds.take_unix_listener(0) {
-            l.set_nonblocking(true)?;
-            return Ok(Listener::Unix(UnixListener::from_std(l)?));
-        }
-        if let Some(l) = fds.take_tcp_listener(0)? {
-            l.set_nonblocking(true)?;
-            return Ok(Listener::Tcp(TcpListener::from_std(l)?));
-        }
-        let addr = address(env("PORT"), env("ADDR"), default_addr);
-        match TcpListener::bind(&addr).await {
-            Ok(l) => Ok(Listener::Tcp(l)),
-            Err(e) => Err(io::Error::new(e.kind(), format!("listen on {addr}: {e}"))),
-        }
-    }
-
-    /// The address this listener is bound to.
-    pub fn local_addr(&self) -> io::Result<Addr> {
-        match self {
-            Listener::Tcp(l) => l.local_addr().map(Addr::Tcp),
-            #[cfg(unix)]
-            Listener::Unix(l) => l.local_addr().map(Addr::Unix),
-        }
-    }
-}
-
-impl From<TcpListener> for Listener {
-    fn from(l: TcpListener) -> Self {
-        Listener::Tcp(l)
-    }
-}
-
+/// Returns the first socket passed by systemd socket activation, if it is a
+/// Unix stream socket.
+///
+/// Check this before [`tcp_listener`] to serve on whichever kind systemd
+/// passed, as [`serve`] does.
 #[cfg(unix)]
-impl From<UnixListener> for Listener {
-    fn from(l: UnixListener) -> Self {
-        Listener::Unix(l)
+pub fn unix_listener() -> io::Result<Option<UnixListener>> {
+    // Fails, leaving the socket in place, if it is some other kind.
+    match listenfd::ListenFd::from_env().take_unix_listener(0) {
+        Ok(Some(l)) => {
+            l.set_nonblocking(true)?;
+            UnixListener::from_std(l).map(Some)
+        }
+        Ok(None) | Err(_) => Ok(None),
     }
 }
 
@@ -98,133 +68,6 @@ fn address(port: Option<String>, addr: Option<String>, default_addr: &str) -> St
         (None, Some(addr)) => addr,
         (None, None) => default_addr.to_owned(),
     }
-}
-
-/// The local address of a [`Listener`], or the peer address of a connection.
-#[derive(Debug, Clone)]
-pub enum Addr {
-    /// A TCP address.
-    Tcp(SocketAddr),
-    /// A Unix socket address.
-    #[cfg(unix)]
-    Unix(tokio::net::unix::SocketAddr),
-}
-
-/// Shows a TCP address as `host:port` and a Unix one as its path.
-impl fmt::Display for Addr {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Addr::Tcp(a) => a.fmt(f),
-            #[cfg(unix)]
-            Addr::Unix(a) => match a.as_pathname() {
-                Some(p) => p.display().fmt(f),
-                None => f.write_str("(unnamed)"),
-            },
-        }
-    }
-}
-
-/// A connection accepted by a [`Listener`].
-#[derive(Debug)]
-pub enum Stream {
-    /// A TCP connection.
-    Tcp(TcpStream),
-    /// A Unix socket connection.
-    #[cfg(unix)]
-    Unix(UnixStream),
-}
-
-macro_rules! each {
-    ($self:ident, $s:ident => $e:expr) => {
-        match $self.get_mut() {
-            Stream::Tcp($s) => $e,
-            #[cfg(unix)]
-            Stream::Unix($s) => $e,
-        }
-    };
-}
-
-impl AsyncRead for Stream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        each!(self, s => Pin::new(s).poll_read(cx, buf))
-    }
-}
-
-impl AsyncWrite for Stream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        each!(self, s => Pin::new(s).poll_write(cx, buf))
-    }
-
-    fn poll_write_vectored(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        each!(self, s => Pin::new(s).poll_write_vectored(cx, bufs))
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        match self {
-            Stream::Tcp(s) => s.is_write_vectored(),
-            #[cfg(unix)]
-            Stream::Unix(s) => s.is_write_vectored(),
-        }
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        each!(self, s => Pin::new(s).poll_flush(cx))
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        each!(self, s => Pin::new(s).poll_shutdown(cx))
-    }
-}
-
-impl axum::serve::Listener for Listener {
-    type Io = Stream;
-    type Addr = Addr;
-
-    async fn accept(&mut self) -> (Stream, Addr) {
-        loop {
-            let res = match self {
-                Listener::Tcp(l) => TcpListener::accept(l)
-                    .await
-                    .map(|(s, a)| (Stream::Tcp(s), Addr::Tcp(a))),
-                #[cfg(unix)]
-                Listener::Unix(l) => UnixListener::accept(l)
-                    .await
-                    .map(|(s, a)| (Stream::Unix(s), Addr::Unix(a))),
-            };
-            match res {
-                Ok(conn) => return conn,
-                // Errors about one connection only affect that connection.
-                Err(e) if is_connection_error(&e) => {}
-                // Others, like running out of file descriptors, may pass.
-                Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
-            }
-        }
-    }
-
-    fn local_addr(&self) -> io::Result<Addr> {
-        Listener::local_addr(self)
-    }
-}
-
-fn is_connection_error(e: &io::Error) -> bool {
-    matches!(
-        e.kind(),
-        io::ErrorKind::ConnectionRefused
-            | io::ErrorKind::ConnectionAborted
-            | io::ErrorKind::ConnectionReset
-    )
 }
 
 /// The signal that started a shutdown.
@@ -272,32 +115,80 @@ pub async fn shutdown_signal() -> Signal {
     }
 }
 
-/// Serves `router` on [`Listener::from_env`] until [`shutdown_signal`], then
-/// shuts down gracefully, waiting for requests in flight to finish. It
-/// returns the signal that stopped it.
+/// Serves `router` until [`shutdown_signal`], then shuts down gracefully,
+/// waiting for requests in flight to finish. It returns the signal that
+/// stopped it.
 ///
-/// Prints `Serving on http://ADDR/` (or the socket path) to standard error
-/// once listening.
+/// Same as [`serve_with_shutdown`] with [`shutdown_signal`].
+pub async fn serve(router: Router, default_addr: &str) -> io::Result<Signal> {
+    serve_with_shutdown(router, default_addr, shutdown_signal()).await
+}
+
+/// Serves `router` until `shutdown` completes, then shuts down gracefully,
+/// waiting for requests in flight to finish. It returns what `shutdown`
+/// returned.
+///
+/// It serves on the Unix socket systemd passed ([`unix_listener`]), else on
+/// [`tcp_listener`]. Once listening, it prints `Serving on http://ADDR/` (or
+/// the socket's path) to standard error.
+///
+/// `shutdown` usually waits for [`shutdown_signal`], and then ends anything
+/// that would hold up a graceful shutdown, such as open event streams:
+///
+/// ```no_run
+/// # async fn run(app: axum::Router) -> std::io::Result<()> {
+/// lands::serve_with_shutdown(app, "127.0.0.1:8080", async {
+///     let signal = lands::shutdown_signal().await;
+///     eprintln!("{signal:?}: shutting down");
+/// })
+/// .await
+/// # }
+/// ```
 ///
 /// # Errors
 ///
 /// Fails if the listener cannot be set up.
-pub async fn serve(router: axum::Router, default_addr: &str) -> io::Result<Signal> {
-    let listener = Listener::from_env(default_addr).await?;
-    match listener.local_addr()? {
-        a @ Addr::Tcp(_) => eprintln!("Serving on http://{a}/"),
-        #[cfg(unix)]
-        a @ Addr::Unix(_) => eprintln!("Serving on {a}"),
+pub async fn serve_with_shutdown<F>(
+    router: Router,
+    default_addr: &str,
+    shutdown: F,
+) -> io::Result<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    #[cfg(unix)]
+    if let Some(l) = unix_listener()? {
+        let addr = l.local_addr()?;
+        match addr.as_pathname() {
+            Some(path) => eprintln!("Serving on {}", path.display()),
+            None => eprintln!("Serving on an unnamed Unix socket"),
+        }
+        return run(l, router, shutdown).await;
     }
-    let got = Arc::new(OnceLock::new());
+    let l = tcp_listener(default_addr).await?;
+    eprintln!("Serving on http://{}/", l.local_addr()?);
+    run(l, router, shutdown).await
+}
+
+async fn run<L, F>(listener: L, router: Router, shutdown: F) -> io::Result<F::Output>
+where
+    L: Listener,
+    L::Addr: Debug,
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let got = Arc::new(Mutex::new(None));
     let set = got.clone();
     axum::serve(listener, router)
         .with_graceful_shutdown(async move {
-            let _ = set.set(shutdown_signal().await);
+            let out = shutdown.await;
+            *set.lock().unwrap() = Some(out);
         })
         .await?;
     // axum::serve only returns once the shutdown future has completed.
-    Ok(*got.get().expect("shutdown signal was received"))
+    let out = got.lock().unwrap().take();
+    Ok(out.expect("shutdown future completed"))
 }
 
 /// Replaces the current process with a fresh run of the same executable,
@@ -339,37 +230,30 @@ mod tests {
         assert_eq!(address(s("localhost:4"), None, "x"), "localhost:4");
     }
 
-    #[test]
-    fn addr_display() {
-        let a = Addr::Tcp("127.0.0.1:80".parse().unwrap());
-        assert_eq!(a.to_string(), "127.0.0.1:80");
-    }
-
-    #[cfg(unix)]
     #[tokio::test]
-    async fn unix_addr_display() {
-        let dir = std::env::temp_dir().join(format!("lands-test-{}", std::process::id()));
-        let _ = std::fs::remove_file(&dir);
-        let l = Listener::from(UnixListener::bind(&dir).unwrap());
-        assert_eq!(
-            l.local_addr().unwrap().to_string(),
-            dir.display().to_string()
-        );
-        std::fs::remove_file(&dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn serves_tcp() {
+    async fn serves_until_shutdown_and_returns_its_output() {
         use axum::routing::get;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let l = Listener::from(TcpListener::bind("127.0.0.1:0").await.unwrap());
-        let Addr::Tcp(addr) = l.local_addr().unwrap() else {
-            unreachable!()
+        // Find a free port, then let serve bind it.
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<u8>();
+        let app = Router::new().route("/", get(|| async { "hi" }));
+        let server = tokio::spawn({
+            let addr = addr.to_string();
+            async move { serve_with_shutdown(app, &addr, async { stopped.await.unwrap() }).await }
+        });
+
+        let mut c = loop {
+            match tokio::net::TcpStream::connect(addr).await {
+                Ok(c) => break c,
+                Err(_) => tokio::task::yield_now().await,
+            }
         };
-        let app = axum::Router::new().route("/", get(|| async { "hi" }));
-        tokio::spawn(async move { axum::serve(l, app).await });
-        let mut c = TcpStream::connect(addr).await.unwrap();
         c.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
             .await
             .unwrap();
@@ -377,5 +261,8 @@ mod tests {
         c.read_to_string(&mut res).await.unwrap();
         assert!(res.starts_with("HTTP/1.1 200"), "{res}");
         assert!(res.ends_with("hi"), "{res}");
+
+        stop.send(7).unwrap();
+        assert_eq!(server.await.unwrap().unwrap(), 7);
     }
 }

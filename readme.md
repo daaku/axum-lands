@@ -24,17 +24,29 @@ async fn main() -> std::io::Result<()> {
 }
 ```
 
-[`serve`] is the common case. For more control, such as doing something when
-shutdown begins, use [`Listener`] and [`shutdown_signal`] with
-[`axum::serve`] directly:
+[`serve`] is the common case. To do something when shutdown begins, such as
+ending open event streams, use [`serve_with_shutdown`]; it returns what the
+shutdown future returns:
 
 ```rust,no_run
 async fn run(app: axum::Router) -> std::io::Result<()> {
-    let listener = lands::Listener::from_env("127.0.0.1:8080").await?;
+    lands::serve_with_shutdown(app, "127.0.0.1:8080", async {
+        let signal = lands::shutdown_signal().await;
+        eprintln!("{signal:?}: shutting down");
+    })
+    .await
+}
+```
+
+For full control, [`tcp_listener`] and [`unix_listener`] give the plain
+tokio listeners, ready for [`axum::serve`] or anything else:
+
+```rust,no_run
+async fn run(app: axum::Router) -> std::io::Result<()> {
+    let listener = lands::tcp_listener("127.0.0.1:8080").await?;
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
-            let signal = lands::shutdown_signal().await;
-            eprintln!("{signal:?}: shutting down");
+            lands::shutdown_signal().await;
         })
         .await
 }
@@ -58,7 +70,9 @@ This is a Rust port of the Go package [github.com/daaku/lands].
 [`axum::serve`]: https://docs.rs/axum/0.8/axum/fn.serve.html
 [socket]: https://www.freedesktop.org/software/systemd/man/latest/sd_listen_fds.html
 [`serve`]: https://docs.rs/lands/latest/lands/fn.serve.html
-[`Listener`]: https://docs.rs/lands/latest/lands/enum.Listener.html
+[`serve_with_shutdown`]: https://docs.rs/lands/latest/lands/fn.serve_with_shutdown.html
+[`tcp_listener`]: https://docs.rs/lands/latest/lands/fn.tcp_listener.html
+[`unix_listener`]: https://docs.rs/lands/latest/lands/fn.unix_listener.html
 [`shutdown_signal`]: https://docs.rs/lands/latest/lands/fn.shutdown_signal.html
 [`reexec`]: https://docs.rs/lands/latest/lands/fn.reexec.html
 [github.com/daaku/lands]: https://github.com/daaku/lands
