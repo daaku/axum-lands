@@ -10,10 +10,10 @@ use axum::{Router, routing::get};
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     let app = Router::new().route("/", get(|| async { "Hello, World!\n" }));
-    let signal = lands::serve(app, "127.0.0.1:8080").await?;
+    let signal = axum_lands::serve(app, "127.0.0.1:8080").await?;
     eprintln!("Stopped by {signal:?}");
-    if signal == lands::Signal::Hangup {
-        return Err(lands::reexec());
+    if signal == axum_lands::Signal::Hangup {
+        return Err(axum_lands::reexec());
     }
     Ok(())
 }

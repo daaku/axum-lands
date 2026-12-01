@@ -14,21 +14,10 @@ use tokio::net::UnixListener;
 
 /// Returns a TCP listener from the first of:
 ///
-/// 1. The first socket passed by systemd socket activation (`LISTEN_FDS`
-///    and `LISTEN_PID`).
-/// 2. `PORT` from the environment. A number listens on every IPv4
-///    interface (`0.0.0.0:PORT`), and anything with a colon is used as a
-///    `host:port`.
-/// 3. `ADDR` from the environment, a `host:port`.
-/// 4. `default_addr`, a `host:port`.
-///
-/// Empty environment variables are treated as unset.
-///
-/// # Errors
-///
-/// Fails if systemd passed something other than a TCP socket (see
-/// [`unix_listener`] for Unix sockets), or if binding the address fails. The
-/// error names the address.
+/// 1. A socket passed by systemd.
+/// 2. `PORT`: a port (bound on `0.0.0.0`) or a `host:port`.
+/// 3. `ADDR`: a `host:port`.
+/// 4. `default_addr`.
 pub async fn tcp_listener(default_addr: &str) -> io::Result<TcpListener> {
     if let Some(l) = listenfd::ListenFd::from_env().take_tcp_listener(0)? {
         l.set_nonblocking(true)?;
@@ -40,11 +29,7 @@ pub async fn tcp_listener(default_addr: &str) -> io::Result<TcpListener> {
         .map_err(|e| io::Error::new(e.kind(), format!("listen on {addr}: {e}")))
 }
 
-/// Returns the first socket passed by systemd socket activation, if it is a
-/// Unix stream socket.
-///
-/// Check this before [`tcp_listener`] to serve on whichever kind systemd
-/// passed, as [`serve`] does.
+/// Returns the socket passed by systemd, if it is a Unix socket.
 #[cfg(unix)]
 pub fn unix_listener() -> io::Result<Option<UnixListener>> {
     // Fails, leaving the socket in place, if it is some other kind.
@@ -81,16 +66,7 @@ pub enum Signal {
     Hangup,
 }
 
-/// Waits for `SIGINT` (Ctrl-C), `SIGTERM` or `SIGHUP`, and returns which one
-/// arrived. Outside Unix only Ctrl-C is waited for.
-///
-/// Signals are caught from the first call on: their default action, ending
-/// the process, no longer happens.
-///
-/// # Panics
-///
-/// Panics if the signal handlers cannot be installed, or if called outside a
-/// Tokio runtime.
+/// Waits for `SIGINT`, `SIGTERM` or `SIGHUP` (only Ctrl-C outside Unix).
 pub async fn shutdown_signal() -> Signal {
     #[cfg(unix)]
     {
@@ -115,39 +91,23 @@ pub async fn shutdown_signal() -> Signal {
     }
 }
 
-/// Serves `router` until [`shutdown_signal`], then shuts down gracefully,
-/// waiting for requests in flight to finish. It returns the signal that
-/// stopped it.
-///
-/// Same as [`serve_with_shutdown`] with [`shutdown_signal`].
+/// [`serve_with_shutdown`] until [`shutdown_signal`], returning the signal.
 pub async fn serve(router: Router, default_addr: &str) -> io::Result<Signal> {
     serve_with_shutdown(router, default_addr, shutdown_signal()).await
 }
 
-/// Serves `router` until `shutdown` completes, then shuts down gracefully,
-/// waiting for requests in flight to finish. It returns what `shutdown`
-/// returned.
-///
-/// It serves on the Unix socket systemd passed ([`unix_listener`]), else on
-/// [`tcp_listener`]. Once listening, it prints `Serving on http://ADDR/` (or
-/// the socket's path) to standard error.
-///
-/// `shutdown` usually waits for [`shutdown_signal`], and then ends anything
-/// that would hold up a graceful shutdown, such as open event streams:
+/// Serves `router` on [`unix_listener`] or [`tcp_listener`] until `shutdown`
+/// completes, then shuts down gracefully and returns its output.
 ///
 /// ```no_run
 /// # async fn run(app: axum::Router) -> std::io::Result<()> {
-/// lands::serve_with_shutdown(app, "127.0.0.1:8080", async {
-///     let signal = lands::shutdown_signal().await;
+/// axum_lands::serve_with_shutdown(app, "127.0.0.1:8080", async {
+///     let signal = axum_lands::shutdown_signal().await;
 ///     eprintln!("{signal:?}: shutting down");
 /// })
 /// .await
 /// # }
 /// ```
-///
-/// # Errors
-///
-/// Fails if the listener cannot be set up.
 pub async fn serve_with_shutdown<F>(
     router: Router,
     default_addr: &str,
@@ -191,15 +151,10 @@ where
     Ok(out.expect("shutdown future completed"))
 }
 
-/// Replaces the current process with a fresh run of the same executable,
-/// with the same arguments and environment. Like
-/// [`std::os::unix::process::CommandExt::exec`], it only returns on failure.
+/// Re-executes the current binary (from its path, so a rebuilt binary runs)
+/// with the same arguments. Only returns on failure.
 ///
-/// The executable is found by path, so a binary replaced since the process
-/// started, by a new build or an upgrade, is the one that runs.
-///
-/// Sockets from systemd are not passed on, so use this when listening on an
-/// address, or let systemd restart the service instead.
+/// Sockets from systemd are not passed on.
 #[cfg(unix)]
 pub fn reexec() -> io::Error {
     use std::os::unix::process::CommandExt;

@@ -1,5 +1,5 @@
 [package]
-name = "lands"
+name = "axum-lands"
 version = "0.1.0"
 categories = ["web-programming::http-server", "network-programming"]
 edition = "2024"
@@ -12,8 +12,8 @@ keywords = [
 ]
 license = "MIT"
 readme = "readme.md"
-repository = "https://github.com/daaku/lands-rs"
-description = "Listen and serve for axum: systemd socket activation, PORT and ADDR from the environment, and graceful shutdown on signals."
+repository = "https://github.com/daaku/axum-lands"
+description = "Listen and serve for axum: systemd socket activation, PORT/ADDR from the environment, and graceful shutdown."
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = [

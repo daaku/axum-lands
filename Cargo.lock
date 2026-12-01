@@ -61,6 +61,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "axum-lands"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "listenfd",
+ "tokio",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -215,15 +224,6 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "lands"
-version = "0.1.0"
-dependencies = [
- "axum",
- "listenfd",
- "tokio",
 ]
 
 [[package]]
