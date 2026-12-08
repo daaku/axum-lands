@@ -1,6 +1,6 @@
 [package]
 name = "axum-lands"
-version = "0.1.0"
+version = "0.1.1"
 categories = ["web-programming::http-server", "network-programming"]
 edition = "2024"
 keywords = [
@@ -22,6 +22,9 @@ axum = { version = "0.8", default-features = false, features = [
 ] }
 listenfd = "1.0"
 tokio = { version = "1", features = ["macros", "net", "signal"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 axum = "0.8"
