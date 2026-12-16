@@ -1,6 +1,6 @@
 [package]
 name = "axum-lands"
-version = "0.1.1"
+version = "0.1.2"
 categories = ["web-programming::http-server", "network-programming"]
 edition = "2024"
 keywords = [
